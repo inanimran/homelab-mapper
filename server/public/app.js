@@ -46,6 +46,9 @@ let diagramPanY = 0;
 let diagramFrame = null;
 let diagramFitFrame = null;
 let diagramUserAdjusted = false;
+// Whether the last wide layout used two groups (four columns); null before
+// the first layout.
+let diagramLayoutQuad = null;
 let panGesture = null;
 
 // host id -> wing column (0-3; see wingColumns). Sticky across routine polls
@@ -483,38 +486,31 @@ const GENERIC_SERVER_ICON = 'data:image/svg+xml;utf8,' + encodeURIComponent(
     '<path d="M7 7h.01M7 17h.01M11 7h6M11 17h6"/></svg>'
 );
 
-// slug -> 'ok' | 'error' | 'pending'; an unknown slug is probed once. The map
-// is capped so a long-lived page cannot accumulate an entry for every image it
-// ever saw: when it is full the oldest settled entry makes room (re-probing it
-// later is a cached image load), and only a map full of pending probes
-// answers 'skip' until one of them settles.
+// slug -> { state: 'ok' | 'error' | 'pending', at }; an unknown slug is
+// probed once. Nothing is ever evicted: re-probing an evicted slug settles,
+// schedules a refresh and evicts another one, which never converges. Past the
+// cap an unknown slug simply counts as 'error' without a request. A failed
+// probe may run again once ICON_RETRY_MS has passed, so a brief CDN outage
+// does not leave generic icons until a reload; at most once per window, and
+// only when a refresh walks that slug again.
 const iconState = new Map();
-const ICON_STATE_LIMIT = 256;
-
-function evictOldestSettled(map, isSettled) {
-    for (const [key, value] of map) {
-        if (!isSettled(value)) continue;
-        map.delete(key);
-        return true;
-    }
-    return false;
-}
+const ICON_STATE_LIMIT = 4096;
+const ICON_RETRY_MS = 10 * 60 * 1000;
 
 function probeIcon(slug) {
-    const state = iconState.get(slug);
-    if (state) return state;
-    if (iconState.size >= ICON_STATE_LIMIT &&
-        !evictOldestSettled(iconState, value => value !== 'pending')) {
-        return 'skip';
+    const entry = iconState.get(slug);
+    if (entry && !(entry.state === 'error' && Date.now() - entry.at >= ICON_RETRY_MS)) {
+        return entry.state;
     }
-    iconState.set(slug, 'pending');
+    if (!entry && iconState.size >= ICON_STATE_LIMIT) return 'error';
+    iconState.set(slug, { state: 'pending', at: Date.now() });
     const probe = new Image();
     probe.addEventListener('load', () => {
-        iconState.set(slug, 'ok');
+        iconState.set(slug, { state: 'ok', at: Date.now() });
         scheduleIconRefresh();
     });
     probe.addEventListener('error', () => {
-        iconState.set(slug, 'error');
+        iconState.set(slug, { state: 'error', at: Date.now() });
         scheduleIconRefresh();
     });
     probe.src = `${ICON_CDN}/${slug}.png`;
@@ -534,9 +530,11 @@ function isBareImageId(image) {
 const ICON_SLUG = /^[a-z0-9-]{1,64}$/;
 const ICON_CANDIDATE_LIMIT = 10;
 
-// The container's icon may be our own logo instead of a CDN icon; "self" is a
-// sentinel candidate that resolves to the same favicon the header uses.
-const SELF_ICON_SLUG = 'self';
+// The container's icon may be our own logo instead of a CDN icon. "@self" is a
+// sentinel candidate that resolves to the same favicon the header uses; it
+// fails ICON_SLUG, so only the homelab-mapper alias can produce it, never a
+// word of a name.
+const SELF_ICON_SLUG = '@self';
 const SELF_ICON_SRC = 'favicon.svg';
 
 // Words that either exist in the CDN (git, code, box) and would be wrong
@@ -618,11 +616,11 @@ function iconCandidates(container) {
 
     const list = [];
     const seen = new Set();
-    const add = (slug) => {
+    const add = (slug, isAlias = false) => {
         if (list.length >= ICON_CANDIDATE_LIMIT) return;
         const value = str(slug).toLowerCase();
         if (seen.has(value)) return;
-        if (value !== SELF_ICON_SLUG) {
+        if (!(isAlias && value === SELF_ICON_SLUG)) {
             if (!ICON_SLUG.test(value) || ICON_STOP_WORDS.has(value) || /^\d+$/.test(value)) return;
         }
         seen.add(value);
@@ -635,7 +633,7 @@ function iconCandidates(container) {
     for (const [alias, slug] of ICON_ALIASES) {
         if (!segmentHasAlias(last, alias) && !segmentHasAlias(name, alias) &&
             !namespaces.some(segment => segmentHasAlias(segment, alias))) continue;
-        add(slug);
+        add(slug, true);
     }
 
     if (last) {
@@ -657,11 +655,13 @@ function iconCandidates(container) {
     return list;
 }
 
-// image + container name -> resolved icon. Only a settled outcome is cached,
-// so a pending probe is walked again once it settles. Past the limit the
-// oldest entry goes.
+// image + container name -> { src, retryAt }. Only a settled outcome is
+// cached, so a pending probe is walked again once it settles. An outcome that
+// rests on a failed probe expires with that failure's retry window, so the
+// next refresh after it re-walks the candidates. Past the limit nothing new
+// is cached and the walk just runs each time, against probe states only.
 const iconCache = new Map();
-const ICON_CACHE_LIMIT = 256;
+const ICON_CACHE_LIMIT = 4096;
 
 /**
  * Resolve the icon for a container by walking its candidates in order: the
@@ -671,10 +671,14 @@ const ICON_CACHE_LIMIT = 256;
 function getAppIcon(container) {
     const key = str(container && container.image) + '\n' + iconContainerName(container);
     const cached = iconCache.get(key);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+        if (!cached.retryAt || Date.now() < cached.retryAt) return cached.src;
+        iconCache.delete(key);
+    }
 
     let src = CONTAINER_ICON;
     let settled = true;
+    let retryAt = 0;
     for (const slug of iconCandidates(container)) {
         if (slug === SELF_ICON_SLUG) {
             src = SELF_ICON_SRC;
@@ -685,15 +689,20 @@ function getAppIcon(container) {
             src = `${ICON_CDN}/${slug}.png`;
             break;
         }
-        if (state === 'pending' || state === 'skip') {
+        if (state === 'pending') {
             settled = false;
             break;
         }
-        // 'error': this candidate has no icon, try the next one.
+        // 'error': this candidate has no icon, try the next one. A slug
+        // refused by the cap has no entry and never retries.
+        const failed = iconState.get(slug);
+        if (failed) {
+            const at = failed.at + ICON_RETRY_MS;
+            if (!retryAt || at < retryAt) retryAt = at;
+        }
     }
-    if (settled) {
-        if (iconCache.size >= ICON_CACHE_LIMIT) evictOldestSettled(iconCache, () => true);
-        iconCache.set(key, src);
+    if (settled && iconCache.size < ICON_CACHE_LIMIT) {
+        iconCache.set(key, { src, retryAt });
     }
     return src;
 }
@@ -1025,18 +1034,22 @@ function updateHostMeta(metaEl, host) {
 /**
  * A colon-separated fingerprint as fixed lines of `perLine` byte pairs, so
  * the pinned and presented values break at the same place and line up pair
- * for pair. Each line keeps its trailing colon, so textContent (and a copy)
- * is the unchanged fingerprint.
+ * for pair. The lines are unbreakable inline spans with a <wbr> after each,
+ * inside a parent exactly one line wide (.fp-wrap, in ch), so they wrap only
+ * at the <wbr>s. Each line keeps its trailing colon and nothing between them
+ * is a newline, so textContent (and a copied selection) is the unchanged
+ * fingerprint on one line.
  */
 function fingerprintLineNodes(fingerprint, perLine) {
     const parts = fingerprint.split(':');
-    const lines = [];
+    const nodes = [];
     for (let i = 0; i < parts.length; i += perLine) {
         const chunk = parts.slice(i, i + perLine).join(':');
         const more = i + perLine < parts.length;
-        lines.push(el('span', { className: 'fp-line', text: more ? chunk + ':' : chunk }));
+        nodes.push(el('span', { className: 'fp-line', text: more ? chunk + ':' : chunk }));
+        if (more) nodes.push(el('wbr'));
     }
-    return lines;
+    return nodes;
 }
 
 function updateCertRows(container, rows) {
@@ -1047,7 +1060,7 @@ function updateCertRows(container, rows) {
     for (const row of rows) {
         const valueNode = row.v
             ? el('span', {
-                className: 'cert-diff-v' + (row.className ? ' ' + row.className : ''),
+                className: 'cert-diff-v fp-wrap' + (row.className ? ' ' + row.className : ''),
                 title: row.title || row.v
             }, fingerprintLineNodes(row.v, 8))
             : el('span', { className: 'cert-diff-v muted', text: row.empty || '—' });
@@ -1336,7 +1349,7 @@ function updateHostBanner(entry, host, statusKey) {
             { k: 'Presented', v: pending, empty: 'Not received yet', className: 'new' }
         ]);
         refs.trustBtn.classList.remove('hidden');
-        refs.trustBtn.disabled = !pending;
+        refs.trustBtn.disabled = !pending || trustInFlight.has(num(host.id));
         refs.trustBtn.title = pending
             ? 'Trust the certificate the agent is presenting'
             : 'Waiting for the agent to present its certificate';
@@ -1461,13 +1474,21 @@ function updateHostCard(entry, host, filterInfo) {
     // opens the fingerprint dialog. "Verified" is the plain-language label
     // for a pinned certificate the agent is still presenting.
     const fingerprint = str(host.cert_fingerprint).trim();
-    const certChanged = statusKey === 'cert_mismatch';
+    // A pending fingerprint means the agent is presenting another
+    // certificate, whatever the status says.
+    const pendingFingerprint = str(host.pending_fingerprint).trim();
+    const certChanged = statusKey === 'cert_mismatch' || Boolean(pendingFingerprint);
     const verified = Boolean(fingerprint) && !certChanged;
     setText(refs.tlsText, verified ? 'Verified' : 'Unverified');
     let tlsTitle = 'Certificate verified. Show its fingerprint';
-    if (certChanged) tlsTitle = 'The agent presented a different certificate. Show the pinned fingerprint';
+    if (certChanged) tlsTitle = 'Certificate changed: the agent presented a different certificate. Show the pinned fingerprint';
     else if (!fingerprint) tlsTitle = 'Not verified yet: the certificate is pinned on the first successful poll';
-    if (refs.tls.title !== tlsTitle) refs.tls.title = tlsTitle;
+    // The visible text is only "Verified"/"Unverified"; the accessible name
+    // carries the whole explanation, as the tooltip does.
+    if (refs.tls.title !== tlsTitle) {
+        refs.tls.title = tlsTitle;
+        refs.tls.setAttribute('aria-label', tlsTitle);
+    }
     refs.tls.classList.toggle('is-muted', !fingerprint);
 
     updateHostBanner(entry, host, statusKey);
@@ -1719,6 +1740,11 @@ function layoutDiagram() {
     const entries = visibleDiagramEntries();
     const columns = narrow ? 1 : diagramColumnCount(entries.length);
     diagramContainer.classList.toggle('layout-quad', columns === 4);
+    // Switching between one group and two moves every card, so a pan or zoom
+    // made for the old layout can leave the canvas blank: frame it afresh.
+    const quad = columns === 4;
+    if (diagramLayoutQuad !== null && diagramLayoutQuad !== quad) resetDiagramFraming();
+    diagramLayoutQuad = quad;
 
     const scope = (narrow ? 'narrow' : 'wide' + columns) + '\u0000' + normalizedQuery();
     const rebalance = diagramWingScope !== scope;
@@ -2025,6 +2051,13 @@ function scheduleDiagramDraw() {
         layoutDiagram();
         drawConnectors();
     });
+}
+
+// Drop the user's pan/zoom and fit again, for changes that move the cards
+// out from under it (a new filter, a different group layout).
+function resetDiagramFraming() {
+    diagramUserAdjusted = false;
+    scheduleDiagramFit();
 }
 
 function scheduleDiagramFit() {
@@ -2628,8 +2661,18 @@ async function deleteHost(id) {
     }
 }
 
+// Hosts with a trust request on the wire. Their "Trust cert" buttons stay
+// disabled until it settles, including buttons a re-render recreates.
+const trustInFlight = new Set();
+
+function setTrustButtonsDisabled(id, disabled) {
+    for (const btn of document.querySelectorAll('button[data-action="trust-host"]')) {
+        if (num(btn.dataset.hostId) === id) btn.disabled = disabled;
+    }
+}
+
 async function trustHost(id) {
-    if (!id) return;
+    if (!id || trustInFlight.has(id)) return;
 
     const host = findHostById(id);
     const pending = host ? str(host.pending_fingerprint).trim() : '';
@@ -2644,8 +2687,10 @@ async function trustHost(id) {
         "Compare it with the fingerprint printed in the agent's startup log " +
         'before accepting.'
     );
-    if (!confirmed) return;
+    if (!confirmed || trustInFlight.has(id)) return;
 
+    trustInFlight.add(id);
+    setTrustButtonsDisabled(id, true);
     try {
         const res = await apiFetch(`/api/hosts/trust?id=${encodeURIComponent(id)}`, {
             method: 'POST',
@@ -2661,6 +2706,12 @@ async function trustHost(id) {
         if (!(err instanceof SessionExpiredError)) {
             showToast('Failed to trust the new certificate');
         }
+    } finally {
+        trustInFlight.delete(id);
+        // Back to what the banner says for the host now: still disabled when
+        // there is no pending certificate left to trust.
+        const current = findHostById(id);
+        setTrustButtonsDisabled(id, !(current && str(current.pending_fingerprint).trim()));
     }
 }
 
@@ -2978,6 +3029,7 @@ diagramViewBtn.addEventListener('click', () => setView('diagram'));
 filterInput.addEventListener('input', () => {
     filterQuery = filterInput.value;
     renderCurrentView();
+    resetDiagramFraming();
 });
 
 filterInput.addEventListener('keydown', (event) => {
@@ -2986,6 +3038,7 @@ filterInput.addEventListener('keydown', (event) => {
         filterInput.value = '';
         filterQuery = '';
         renderCurrentView();
+        resetDiagramFraming();
     } else {
         filterInput.blur();
     }
@@ -3038,19 +3091,55 @@ function endPan(event) {
 diagramStage.addEventListener('pointerup', endPan);
 diagramStage.addEventListener('pointercancel', endPan);
 
+function panDiagramBy(dx, dy) {
+    if (dx === 0 && dy === 0) return;
+    diagramUserAdjusted = true;
+    diagramNeedsFit = false;
+    diagramPanX -= dx;
+    diagramPanY -= dy;
+    applyDiagramTransform();
+}
+
+// The stage clips with overflow:hidden, but the browser still scrolls it to
+// bring a focused off-screen tile into view, and Fit only resets the pan.
+// Fold any such scroll into the pan so the transform stays the only offset.
+diagramStage.addEventListener('scroll', () => {
+    const dx = diagramStage.scrollLeft;
+    const dy = diagramStage.scrollTop;
+    if (dx === 0 && dy === 0) return;
+    diagramStage.scrollLeft = 0;
+    diagramStage.scrollTop = 0;
+    panDiagramBy(dx, dy);
+});
+
+// A plain wheel or trackpad scroll pans (shift turns a vertical wheel
+// horizontal); ctrl+wheel, which is also what a trackpad pinch reports,
+// zooms around the cursor.
 window.addEventListener('wheel', (event) => {
     if (currentView !== 'diagram' || diagramContainer.classList.contains('hidden')) return;
     if (window.matchMedia('(max-width: 639px)').matches) return;
-    if (!event.ctrlKey) return;
     const target = event.target instanceof Element ? event.target : null;
     if (!target || !target.closest('#diagram-container')) return;
     event.preventDefault();
-    const stageRect = diagramStage.getBoundingClientRect();
-    setDiagramZoom(
-        diagramZoom * (event.deltaY < 0 ? 1.1 : 0.9),
-        event.clientX - stageRect.left,
-        event.clientY - stageRect.top
-    );
+    if (event.ctrlKey) {
+        const stageRect = diagramStage.getBoundingClientRect();
+        setDiagramZoom(
+            diagramZoom * (event.deltaY < 0 ? 1.1 : 0.9),
+            event.clientX - stageRect.left,
+            event.clientY - stageRect.top
+        );
+        return;
+    }
+    let scale = 1;
+    if (event.deltaMode === 1) scale = 16;
+    else if (event.deltaMode === 2) scale = diagramStage.clientHeight || 1;
+    let dx = event.deltaX * scale;
+    let dy = event.deltaY * scale;
+    if (event.shiftKey && dx === 0) {
+        dx = dy;
+        dy = 0;
+    }
+    panDiagramBy(dx, dy);
 }, { passive: false });
 
 // --- Detail modal wiring --------------------------------------------------

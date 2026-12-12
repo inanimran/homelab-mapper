@@ -185,7 +185,9 @@ func (a *App) pollHost(ctx context.Context, target pollTarget) {
 			return
 		}
 		if ctx.Err() != nil {
-			// Shutting down; not a host failure.
+			// The poll was cancelled, not failed: the server is shutting
+			// down, or a caller's deadline ran out (the trust handler then
+			// polls again in the background). Either way, not a host failure.
 			return
 		}
 		a.failPoll(target.id, statusOffline, "agent request failed", err)

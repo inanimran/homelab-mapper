@@ -725,12 +725,22 @@ func (a *App) trustHostHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Poll the agent before answering so the UI's refresh shows the host's
 	// real state rather than the interim offline status written above. A
-	// slow or unreachable agent only delays the reply by trustPollTimeout;
-	// the regular poll loop picks it up after that.
+	// slow or unreachable agent only delays the reply by trustPollTimeout.
+	// A poll cut off by that deadline (or by the client going away) records
+	// nothing, so it is handed to a background poll instead of waiting for
+	// the next tick; server shutdown is the one case left alone.
 	if !a.DisableBackgroundPoll {
-		ctx, cancel := context.WithTimeout(r.Context(), trustPollTimeout)
+		timeout := a.TrustPollTimeout
+		if timeout <= 0 {
+			timeout = trustPollTimeout
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		a.pollHostByID(ctx, id)
+		cutOff := ctx.Err() != nil
 		cancel()
+		if cutOff && (a.Ctx == nil || a.Ctx.Err() == nil) {
+			a.pollAsync(id)
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -119,6 +119,10 @@ type App struct {
 	// a network poll against a fake URL.
 	DisableBackgroundPoll bool
 
+	// TrustPollTimeout bounds the poll the trust handler runs before it
+	// answers; zero means trustPollTimeout. Tests shorten it.
+	TrustPollTimeout time.Duration
+
 	throttle *authThrottle
 
 	pollWG sync.WaitGroup

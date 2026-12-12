@@ -1121,8 +1121,17 @@ input:focus-visible,
     -webkit-user-select: all;
 }
 
+/* One line of 8 pairs ("AA:...:HH:") is 24 characters of the mono font; the
+   wrapper is exactly that wide, so the unbreakable lines wrap only at the
+   <wbr> after each and a copy stays on one line. */
+.cert-diff-v.fp-wrap {
+    white-space: normal;
+    width: 24ch;
+    flex: none;
+}
+
 .fp-line {
-    display: block;
+    white-space: nowrap;
 }
 
 .cert-diff-v.new {
@@ -2332,13 +2341,17 @@ input:focus-visible,
     display: none;
 }
 
+/* Every item's separator hangs in its own left padding (below). The strip is
+   pulled left by that padding and clipped there, so the dot of the first
+   item, and of any item that wraps to the start of a line, is never shown. */
 .in-diagram .telemetry-strip {
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;
     gap: 2px 0;
     padding: 0;
-    margin: 0;
+    margin: 0 0 0 -20px;
+    clip-path: inset(0 0 0 20px);
     width: auto;
     max-width: none;
     background: none;
@@ -2351,14 +2364,19 @@ input:focus-visible,
 }
 
 .in-diagram .telemetry-strip .telemetry-item {
+    position: relative;
     display: inline-flex;
     align-items: baseline;
     gap: 5px;
+    padding-left: 20px;
 }
 
-.in-diagram .telemetry-strip .telemetry-item + .telemetry-item::before {
+.in-diagram .telemetry-strip .telemetry-item::before {
     content: '\00b7';
-    margin: 0 9px;
+    position: absolute;
+    left: 0;
+    width: 20px;
+    text-align: center;
     color: var(--text-dim);
 }
 

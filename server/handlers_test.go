@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestGetHostsEmptyAndTokenHidden(t *testing.T) {
@@ -321,6 +325,112 @@ func TestTrustHostPendingFingerprint(t *testing.T) {
 	}
 	if status != statusOffline {
 		t.Errorf("status = %q, want offline until re-polled", status)
+	}
+}
+
+// pendingTrustHost inserts a host whose pin no longer matches the agent at
+// url and whose pending fingerprint is the cert that agent presents.
+func pendingTrustHost(t *testing.T, app *App, server *httptest.Server) (int, string) {
+	t.Helper()
+	id := insertHost(t, app.DB, "Agent", server.URL, "tok")
+	pending := certificateFingerprint(server.Certificate().Raw)
+	if _, err := app.DB.Exec("UPDATE hosts SET cert_fingerprint = '11:22:33', pending_fingerprint = ?, status = 'cert_mismatch' WHERE id = ?", pending, id); err != nil {
+		t.Fatalf("setting pending fingerprint: %v", err)
+	}
+	return id, pending
+}
+
+// enableTrustPoll lets the trust handler poll, with background polls tied to
+// a context that is cancelled and drained when the test ends.
+func enableTrustPoll(t *testing.T, app *App) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	app.Ctx = ctx
+	app.DisableBackgroundPoll = false
+	t.Cleanup(func() {
+		cancel()
+		app.pollWG.Wait()
+	})
+}
+
+func hostStatus(t *testing.T, app *App, id int) string {
+	t.Helper()
+	var status string
+	if err := app.DB.QueryRow("SELECT status FROM hosts WHERE id = ?", id).Scan(&status); err != nil {
+		t.Fatalf("reading status: %v", err)
+	}
+	return status
+}
+
+func TestTrustHostPollsBeforeAnswering(t *testing.T) {
+	agent := newFakeAgent(t, "tok", sampleMetrics())
+	app, _ := newTestApp(t)
+	enableTrustPoll(t, app)
+	id, pending := pendingTrustHost(t, app, agent.server)
+
+	rec := serve(t, app.routes(), trustRequest(t, id, pending, "application/json"))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("trust status = %d, want 204 (body %q)", rec.Code, rec.Body.String())
+	}
+	if status := hostStatus(t, app, id); status != statusOnline {
+		t.Errorf("status right after trust = %q, want online", status)
+	}
+}
+
+func TestTrustHostSlowAgentRepollsInBackground(t *testing.T) {
+	var requests atomic.Int32
+	release := make(chan struct{})
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(sampleMetrics())
+	}))
+	defer server.Close()
+	// Runs before server.Close, so no handler is still blocked on it.
+	releaseOnce := func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}
+	defer releaseOnce()
+
+	app, _ := newTestApp(t)
+	enableTrustPoll(t, app)
+	app.TrustPollTimeout = 100 * time.Millisecond
+	id, pending := pendingTrustHost(t, app, server)
+
+	start := time.Now()
+	rec := serve(t, app.routes(), trustRequest(t, id, pending, "application/json"))
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("trust took %v with a %v poll timeout", elapsed, app.TrustPollTimeout)
+	}
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("trust status = %d, want 204 (body %q)", rec.Code, rec.Body.String())
+	}
+	if status := hostStatus(t, app, id); status != statusOffline {
+		t.Errorf("status after a timed-out trust poll = %q, want offline", status)
+	}
+
+	// The cut-off poll is retried in the background; once the agent answers
+	// it brings the host online.
+	deadline := time.Now().Add(5 * time.Second)
+	for requests.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("agent saw %d requests, want a background re-poll", requests.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	releaseOnce()
+	app.pollWG.Wait()
+	if status := hostStatus(t, app, id); status != statusOnline {
+		t.Errorf("status after the background re-poll = %q, want online", status)
 	}
 }
 

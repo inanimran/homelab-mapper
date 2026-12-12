@@ -31,3 +31,5 @@ A few design decisions are intentional and worth knowing before reporting:
 - **UI authentication is off by default.** That is intended for trusted LANs.
   If the UI is exposed beyond your LAN, enable `AUTH_ENABLED` and put the UI
   behind a TLS-terminating reverse proxy.
+
+See [docs/security.md](./docs/security.md) for security notes on deploying Homelab Mapper.
