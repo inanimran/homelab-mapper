@@ -39,18 +39,20 @@ topology diagram.
 
 ## Quick start
 
-**1. Server.** On your management node, copy `docker-compose.server.yml` and
+**1. Server.** On your management node, download `docker-compose.server.yml` and
 start it. The dashboard is served at `http://<server-ip>:8080`.
 
 ```bash
+curl -fsSLO https://raw.githubusercontent.com/inanimran/homelab-mapper/main/docker-compose.server.yml
 docker compose -f docker-compose.server.yml up -d
 ```
 
-**2. Agent.** On every host you want to monitor, copy `docker-compose.agent.yml`,
-generate a token, and start it. The compose file refuses to start without
-`AUTH_TOKEN`.
+**2. Agent.** On every host you want to monitor, download
+`docker-compose.agent.yml`, generate a token, and start it. The compose file
+refuses to start without `AUTH_TOKEN`.
 
 ```bash
+curl -fsSLO https://raw.githubusercontent.com/inanimran/homelab-mapper/main/docker-compose.agent.yml
 echo "AUTH_TOKEN=$(openssl rand -hex 32)" > .env
 docker compose -f docker-compose.agent.yml up -d
 ```
@@ -61,8 +63,15 @@ docker compose -f docker-compose.agent.yml up -d
 - **URL**: `https://<agent-ip>:8443`
 - **API token**: the `AUTH_TOKEN` you set on that agent
 
-To try everything on one machine, the combined `docker-compose.yml` runs the
-server and an agent together; add the agent with the URL `https://agent:8443`.
+To try everything on one machine, download the combined `docker-compose.yml`,
+which runs the server and an agent together (add the agent with the URL
+`https://agent:8443`):
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/inanimran/homelab-mapper/main/docker-compose.yml
+echo "AUTH_TOKEN=$(openssl rand -hex 32)" > .env
+docker compose up -d
+```
 
 Images are published as `:edge` from every push to `main` and as `:latest` from
 the first `v*` release. The compose files use `:latest`. Until the first release

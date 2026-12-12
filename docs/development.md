@@ -1,6 +1,6 @@
 # Development
 
-Each component is its own Go module and requires **Go 1.26+**:
+Each component is its own Go module and requires **Go 1.27+**:
 
 ```bash
 cd agent

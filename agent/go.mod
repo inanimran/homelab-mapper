@@ -1,6 +1,6 @@
 module homelab-mapper/agent
 
-go 1.26.0
+go 1.27.0
 
 require (
 	github.com/moby/moby/api v1.57.0
