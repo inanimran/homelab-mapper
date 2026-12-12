@@ -1,0 +1,22 @@
+# Runtime state and secrets, never part of the build context.
+certs/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.key
+*.crt
+.env
+
+# Built binaries; the Dockerfile compiles its own.
+agent
+server
+
+# Editor/IDE
+.idea/
+.vscode/
+
+# Dockerfile itself is not needed in the context.
+Dockerfile
+.dockerignore

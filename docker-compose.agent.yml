@@ -1,0 +1,41 @@
+# Production agent deployment. Copy to each host you want to monitor.
+services:
+  agent:
+    image: ghcr.io/inanimran/homelab-mapper-agent:latest
+    container_name: mapper_agent
+    ports:
+      # Host side only: the container always listens on 8443 (see PORT below).
+      # On a VPS with Tailscale on the host, set AGENT_BIND_IP to the host's
+      # Tailscale IP (`tailscale ip -4`) so the agent is reachable only over the
+      # tailnet. The default 0.0.0.0 publishes on every interface, which is fine
+      # on a trusted LAN. AGENT_PORT changes only the port on the host.
+      - "${AGENT_BIND_IP:-0.0.0.0}:${AGENT_PORT:-8443}:8443"
+    volumes:
+      # Read-only access to the Docker socket is still root-equivalent on this host.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Persists the agent's TLS certificate so the server's pinned fingerprint
+      # stays valid across restarts. Docker creates ./certs owned by root, which
+      # the container can write to; chown it to root if you pre-create it.
+      - ./certs:/certs
+      # Reported hostname and OS/distribution. HOST_ETC points at /host/etc, so
+      # these two files must be mounted there; the container has neither.
+      - /etc/hostname:/host/etc/hostname:ro
+      - /etc/os-release:/host/etc/os-release:ro
+      - /:/hostfs:ro,rslave
+    restart: unless-stopped
+    # Only the /certs volume is writable. The agent runs as root only to use the
+    # mounted Docker socket, so it needs no capabilities.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - PORT=8443
+      # Required: compose refuses to start without AUTH_TOKEN (from the shell or
+      # a .env file next to this compose file). Generate one with:
+      # openssl rand -hex 32
+      - AUTH_TOKEN=${AUTH_TOKEN:?set AUTH_TOKEN (openssl rand -hex 32)}
+      - CERT_DIR=/certs
+      - HOST_ETC=/host/etc
+      - DISK_PATH=/hostfs

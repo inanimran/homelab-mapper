@@ -1,0 +1,35 @@
+# Production server deployment. See README.md for details.
+services:
+  server:
+    image: ghcr.io/inanimran/homelab-mapper-server:latest
+    container_name: mapper_server
+    ports:
+      - "8080:8080"
+    volumes:
+      # Named volume: Docker creates it with the image's uid 65532 ownership,
+      # so the server can write to it. If you prefer a bind mount instead
+      # (e.g. - ./data:/data), chown it first: sudo chown -R 65532:65532 ./data
+      - mapper_data:/data
+    restart: unless-stopped
+    # The image needs no writable paths besides the /data volume.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - PORT=8080
+      - DB_PATH=/data/data.db
+      # Authentication is off by default. That is fine on a trusted LAN; to
+      # require Basic auth, uncomment AUTH_ENABLED and set ADMIN_PASSWORD.
+      - AUTH_ENABLED=false
+      # - AUTH_ENABLED=true
+      # - ADMIN_USER=admin
+      # - ADMIN_PASSWORD=choose-a-strong-password
+      # Hostnames you reach the UI at; other Host headers get 421 (DNS rebinding protection).
+      # Recommended even with auth off. Example: mapper.lan,192.168.1.10
+      # - ALLOWED_HOSTS=mapper.lan,192.168.1.10
+
+volumes:
+  mapper_data:
+    name: mapper_data

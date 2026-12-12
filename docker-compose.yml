@@ -1,0 +1,78 @@
+# Local evaluation: server + agent on one machine.
+# Pulls the published multi-arch images from GHCR.
+#
+# Create a .env file with an agent token before starting:
+#   echo "AUTH_TOKEN=$(openssl rand -hex 32)" > .env
+services:
+  server:
+    image: ghcr.io/inanimran/homelab-mapper-server:latest
+    container_name: mapper_server_local
+    ports:
+      - "8080:8080"
+    volumes:
+      # Named volume: Docker creates it with the image's uid 65532 ownership,
+      # so the server can write to it. If you prefer a bind mount instead
+      # (e.g. - ./data:/data), chown it first: sudo chown -R 65532:65532 ./data
+      - mapper_data:/data
+    restart: unless-stopped
+    # The image needs no writable paths besides the /data volume.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - PORT=8080
+      - DB_PATH=/data/data.db
+      # Authentication is off by default. That is fine on a trusted LAN; to
+      # require Basic auth, uncomment AUTH_ENABLED and set ADMIN_PASSWORD.
+      - AUTH_ENABLED=false
+      # - AUTH_ENABLED=true
+      # - ADMIN_USER=admin
+      # - ADMIN_PASSWORD=choose-a-strong-password
+      # Hostnames you reach the UI at; other Host headers get 421 (DNS rebinding protection).
+      # Recommended even with auth off. Example: mapper.lan,192.168.1.10
+      # - ALLOWED_HOSTS=mapper.lan,192.168.1.10
+
+  agent:
+    image: ghcr.io/inanimran/homelab-mapper-agent:latest
+    container_name: mapper_agent_local
+    ports:
+      # Host side only: the container always listens on 8443 (see PORT below).
+      # On a VPS with Tailscale on the host, set AGENT_BIND_IP to the host's
+      # Tailscale IP (`tailscale ip -4`) so the agent is reachable only over the
+      # tailnet. The default 0.0.0.0 publishes on every interface, which is fine
+      # on a trusted LAN. AGENT_PORT changes only the port on the host.
+      - "${AGENT_BIND_IP:-0.0.0.0}:${AGENT_PORT:-8443}:8443"
+    volumes:
+      # Read-only access to the Docker socket is still root-equivalent on this host.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Persists the agent's TLS certificate so the server's pinned fingerprint
+      # stays valid across restarts. Docker creates ./certs owned by root, which
+      # the container can write to; chown it to root if you pre-create it.
+      - ./certs:/certs
+      # Reported hostname and OS/distribution. HOST_ETC points at /host/etc, so
+      # these two files must be mounted there; the container has neither.
+      - /etc/hostname:/host/etc/hostname:ro
+      - /etc/os-release:/host/etc/os-release:ro
+      - /:/hostfs:ro,rslave
+    restart: unless-stopped
+    # Only the /certs volume is writable. The agent runs as root only to use the
+    # mounted Docker socket, so it needs no capabilities.
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - PORT=8443
+      # Required: compose refuses to start without AUTH_TOKEN (from .env or the
+      # environment). Generate one with: openssl rand -hex 32
+      - AUTH_TOKEN=${AUTH_TOKEN:?set AUTH_TOKEN (openssl rand -hex 32)}
+      - CERT_DIR=/certs
+      - HOST_ETC=/host/etc
+      - DISK_PATH=/hostfs
+
+volumes:
+  mapper_data:
+    name: mapper_data
